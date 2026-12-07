@@ -1,0 +1,88 @@
+name: Build and Deploy React + FastAPI to EKS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  EKS_CLUSTER_NAME: streamlit-eks
+
+jobs:
+  deploy:
+    name: Build images and deploy to EKS
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActionsReactFastAPI
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push backend image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build -t "$REGISTRY/streamlit-demo:backend-$IMAGE_TAG" ./backend
+          docker push "$REGISTRY/streamlit-demo:backend-$IMAGE_TAG"
+
+      - name: Build and push frontend image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build -t "$REGISTRY/streamlit-demo:frontend-$IMAGE_TAG" ./frontend
+          docker push "$REGISTRY/streamlit-demo:frontend-$IMAGE_TAG"
+
+      - name: Configure kubectl for EKS
+        run: |
+          aws eks update-kubeconfig \
+            --region "$AWS_REGION" \
+            --name "$EKS_CLUSTER_NAME"
+          kubectl get nodes
+
+      - name: Apply Kubernetes manifests
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          sed "s|IMAGE_PLACEHOLDER_BACKEND|$REGISTRY/streamlit-demo:backend-$IMAGE_TAG|g" \
+            k8s/backend-deployment.yaml | kubectl apply -f -
+          kubectl apply -f k8s/backend-service.yaml
+
+          # Wait for the internal API service before exposing the frontend rollout.
+          kubectl rollout status deployment/fastapi-deployment --timeout=180s
+
+          sed "s|IMAGE_PLACEHOLDER_FRONTEND|$REGISTRY/streamlit-demo:frontend-$IMAGE_TAG|g" \
+            k8s/frontend-deployment.yaml | kubectl apply -f -
+          kubectl apply -f k8s/frontend-service.yaml
+
+      - name: Verify deployments
+        run: |
+          kubectl rollout status deployment/fastapi-deployment --timeout=180s
+          kubectl rollout status deployment/react-deployment --timeout=180s
+          kubectl get deployments,pods,services -o wide
+
+      - name: Show application LoadBalancer
+        run: |
+          kubectl get service react-service
